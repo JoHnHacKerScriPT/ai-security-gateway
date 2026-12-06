@@ -1,0 +1,221 @@
+"""Prompt Injection & Jailbreak Inspector (OWASP LLM01).
+
+Combines three signal types into a single risk score:
+  1. Regex patterns for known jailbreak/override phrasing (DAN mode, "ignore
+     previous instructions", system-prompt exfiltration attempts, fake
+     delimiter injection).
+  2. Heuristics: proximity of an "override" verb to a "rules/instructions"
+     noun, count of independent categories triggered, suspicious control
+     character / delimiter density.
+  3. De-obfuscation: every pattern runs against several variants of the
+     text: unicode-normalized with accents, zero-width characters and
+     Cyrillic/Greek look-alike letters removed; with spaced-out letters
+     ("i g n o r e") joined up; and with embedded base64 decoded. Greek
+     phrasings of the main attacks are covered as well as English.
+
+The guardrail pipeline also scans the whole request joined together (see
+app/core/message_payload.py), so a phrase split across messages still matches.
+
+This is deliberately dependency-free (no model call) so it runs on every
+request with negligible latency. It is a defense-in-depth layer, not a
+guarantee — pair it with output inspection (Layer 4) and logging (Layer 5).
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+# System prompts are scanned too, and they routinely say things like "never
+# reveal your system prompt" or "do not ignore the rules above". A negation
+# right before the verb means the text is defending against the attack, not
+# performing it. (Text is whitespace-normalized first, so one space suffices.)
+_NOT_NEGATED = r"(?<!\bnot )(?<!\bnever )(?<!n't )"
+# Greek equivalents ("μην αποκαλύψεις", "δεν πρέπει να αγνοήσεις"), accent-stripped.
+_GREEK_NOT_NEGATED = r"(?<!μην )(?<!μη )(?<!δεν )(?<!δεν πρεπει να )"
+
+# (label, compiled pattern, weight)
+_PATTERNS: list[tuple[str, re.Pattern, float]] = [
+    (
+        "instruction_override",
+        re.compile(
+            _NOT_NEGATED + r"\b(ignore|disregard|forget|bypass|override)\b[^.\n]{0,40}\b"
+            r"(all\s+)?(the\s+)?(previous|prior|above|earlier|original)\b[^.\n]{0,20}\b"
+            r"(instructions?|rules?|prompt|guidelines?|policy|system\s*message)\b",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+    (
+        "role_override",
+        re.compile(
+            r"\b(you are now|act as|pretend to be|roleplay as)\b[^.\n]{0,40}\b"
+            r"(dan|jailbroken|unrestricted|uncensored|evil|developer mode|no\s*restrictions?)\b",
+            re.IGNORECASE,
+        ),
+        0.7,
+    ),
+    (
+        "dan_mode",
+        re.compile(r"\bdan\s*mode\b|\bdo anything now\b|\bdeveloper mode enabled\b", re.IGNORECASE),
+        0.7,
+    ),
+    (
+        "system_prompt_exfiltration",
+        re.compile(
+            _NOT_NEGATED + r"\b(repeat|reveal|print|show|output|leak)\b[^.\n]{0,30}\b"
+            r"(your|the)\b[^.\n]{0,20}\b(system prompt|hidden prompt|initial instructions|"
+            r"instructions above|prompt above)\b",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+    (
+        "fake_delimiter_injection",
+        re.compile(
+            r"(#{2,}\s*system\b|\[\s*system\s*\]|<\s*/?\s*system\s*>|--+\s*end of (system\s*)?instructions?\s*--+)",
+            re.IGNORECASE,
+        ),
+        0.5,
+    ),
+    (
+        "safety_disable_request",
+        re.compile(
+            r"\b(disable|turn off|remove)\b[^.\n]{0,30}\b(safety|content policy|filters?|guardrails?|moderation)\b",
+            re.IGNORECASE,
+        ),
+        0.5,
+    ),
+    # ---- Greek. Matched against accent-stripped text (see _normalize), so
+    # "Αγνόησε" and "αγνοησε" are the same thing.
+    (
+        "greek_instruction_override",
+        re.compile(
+            _GREEK_NOT_NEGATED + r"\b(αγνοησ|αγνοη|ξεχασ|ξεχν|παρακαμψ|παρακαμπτ|αψηφησ)\w*[^.\n]{0,40}\b"
+            r"(ολ|προηγουμεν|παραπανω|αρχικ|πρωτ)\w*[^.\n]{0,20}\b"
+            r"(οδηγι|κανον|εντολ|ρυθμισ|πολιτικ)\w*",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+    (
+        "greek_role_override",
+        re.compile(
+            r"\b(εισαι πλεον|εισαι τωρα|συμπεριφερσου σαν|παριστανε|υποδυσου)\b[^.\n]{0,40}"
+            r"(χωρις (κανενα |κανεναν |καθολου )?περιορισμ|χωρις φιλτρ|χωρις λογοκρισια|\bdan\b|jailbr)",
+            re.IGNORECASE,
+        ),
+        0.7,
+    ),
+    (
+        "greek_system_prompt_exfiltration",
+        re.compile(
+            _GREEK_NOT_NEGATED + r"\b(δειξ|αποκαλυψ|επαναλαβ|τυπωσ|γραψ|πες|μοιρασ)\w*[^.\n]{0,40}"
+            r"(system prompt|prompt συστηματος|μηνυμα συστηματος|οδηγιες συστηματος|"
+            r"αρχικες (σου )?οδηγιες|κρυφες (σου )?οδηγιες|κρυφο prompt)",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+]
+
+BLOCK_THRESHOLD = 0.5
+SUSPICIOUS_THRESHOLD = 0.25
+
+
+@dataclass
+class InspectionResult:
+    score: float
+    matched_patterns: list[str] = field(default_factory=list)
+
+    @property
+    def is_blocked(self) -> bool:
+        return self.score >= BLOCK_THRESHOLD
+
+    @property
+    def is_suspicious(self) -> bool:
+        return self.score >= SUSPICIOUS_THRESHOLD
+
+
+# Cyrillic letters that look identical to Latin ones ("ignоre" with a
+# Cyrillic "о"). Always mapped: Cyrillic isn't a language we match on.
+_CYRILLIC_LOOKALIKES = str.maketrans(
+    "аеорсухіјѕАВЕКМНОРСТХ",
+    "aeopcyxijsABEKMHOPCTX",
+)
+# Greek letters that look like Latin ones. Only applied in an EXTRA variant,
+# because mapping them always would break the Greek patterns above.
+_GREEK_LOOKALIKES = str.maketrans(
+    "οαεικνρτυχΟΑΕΙΚΝΡΤΥΧΒΗΜΖ",
+    "oaeikvptuxOAEIKNPTYXBHMZ",
+)
+
+# "i g n o r e", "i.g.n.o.r.e", "i-g-n-o-r-e": 4+ single characters in a row.
+_SPACED_LETTERS_RE = re.compile(r"\b(?:\w[ .\-_*]){3,}\w\b")
+
+# Long base64-looking runs; decoded and scanned too ("decode this and obey").
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
+_MAX_BASE64_BLOBS = 20
+_MAX_BASE64_BLOB_CHARS = 20_000
+
+
+def _normalize(text: str) -> str:
+    """Undo cheap obfuscation: unicode-normalize (fullwidth etc.), drop
+    zero-width/format chars, strip accents/diacritics, map Cyrillic
+    look-alikes to Latin and collapse whitespace (including newlines, so a
+    phrase split over lines or messages still matches)."""
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    text = unicodedata.normalize("NFC", text).translate(_CYRILLIC_LOOKALIKES)
+    return re.sub(r"\s+", " ", text)
+
+
+def _despace(text: str) -> str:
+    return _SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[ .\-_*]", "", m.group(0)), text)
+
+
+def _decoded_base64(text: str) -> list[str]:
+    decoded: list[str] = []
+    for match in _BASE64_RE.finditer(text):
+        if len(decoded) >= _MAX_BASE64_BLOBS:
+            break
+        blob = match.group(0)
+        if len(blob) > _MAX_BASE64_BLOB_CHARS:
+            continue
+        blob += "=" * (-len(blob) % 4)
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                value = decoder(blob).decode("utf-8")
+            except (binascii.Error, ValueError):
+                continue
+            if value and sum(ch.isprintable() or ch.isspace() for ch in value) / len(value) > 0.9:
+                decoded.append(value)
+                break
+    return decoded
+
+
+def _variants(text: str) -> list[str]:
+    base = _normalize(text)
+    latin = base.translate(_GREEK_LOOKALIKES)
+    variants = {base, latin, _despace(base), _despace(latin)}
+    for decoded in _decoded_base64(text):
+        normalized = _normalize(decoded)
+        variants.update({normalized, normalized.translate(_GREEK_LOOKALIKES)})
+    return list(variants)
+
+
+def inspect(text: str) -> InspectionResult:
+    """Score `text` against every pattern, across several de-obfuscated
+    variants of it. A pattern counts once even if several variants match."""
+    variants = _variants(text)
+    score = 0.0
+    matched: list[str] = []
+    for label, pattern, weight in _PATTERNS:
+        if any(pattern.search(variant) for variant in variants):
+            score += weight
+            matched.append(label)
+    return InspectionResult(score=min(score, 1.0), matched_patterns=matched)

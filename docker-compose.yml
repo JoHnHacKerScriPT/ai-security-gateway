@@ -1,0 +1,42 @@
+# Production-style stack: the image runs exactly as built (no source mount,
+# no auto-reload) with a locked-down container.
+#
+#   docker compose up --build
+#
+# For development with live reload, layer the dev override on top:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+services:
+  redis:
+    # Pinned by digest (see Dockerfile for how to update).
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    # Not published to the host: only the gateway can reach it.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+
+  gateway:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      APP_ENV: production
+      REDIS_URL: redis://redis:6379/0
+      USE_FAKE_REDIS: "false"
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

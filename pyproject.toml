@@ -1,0 +1,32 @@
+[project]
+name = "ai-security-gateway"
+version = "0.1.0"
+# Supported (and tested in CI): Python 3.12, 3.13 and 3.14.
+requires-python = ">=3.12,<3.15"
+
+[tool.ruff]
+line-length = 120
+# Lowest supported version, so ruff never suggests syntax 3.12 can't run.
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+ignore = [
+    "S101",  # assert used (fine in tests; app code has almost none)
+    "UP038", # deprecated rule; tuple form in isinstance is fine and faster
+]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI's dependency-injection markers are meant to be used as defaults.
+extend-immutable-calls = ["fastapi.Body", "fastapi.Depends", "fastapi.Security"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]  # asserts + obviously-fake test credentials
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
