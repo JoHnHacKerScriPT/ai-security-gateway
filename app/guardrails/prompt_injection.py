@@ -10,7 +10,8 @@ Combines three signal types into a single risk score:
   3. De-obfuscation: every pattern runs against several variants of the
      text: unicode-normalized with accents, zero-width characters and
      Cyrillic/Greek look-alike letters removed; with spaced-out letters
-     ("i g n o r e") joined up; and with embedded base64 decoded. Greek
+     ("i g n o r e") joined up, and a fully spaced-out sentence split back
+     into words; and with embedded base64 decoded. Greek
      phrasings of the main attacks are covered as well as English.
 
 The guardrail pipeline also scans the whole request joined together (see
@@ -155,6 +156,53 @@ _GREEK_LOOKALIKES = str.maketrans(
 # "i g n o r e", "i.g.n.o.r.e", "i-g-n-o-r-e": 4+ single characters in a row.
 _SPACED_LETTERS_RE = re.compile(r"\b(?:\w[ .\-_*]){3,}\w\b")
 
+# Joining a run of spaced letters loses the word gaps when a WHOLE sentence is
+# spaced out ("i g n o r e a l l p r e v i o u s ..." -> "ignoreallprevious..."),
+# and the patterns need word boundaries. So a joined run is split back into
+# words using the vocabulary the patterns look for. Only joined runs are
+# re-split, never normal text, so this can't change how ordinary prose matches.
+#
+# Whole words / phrases: spaced on both sides (glued form -> spaced form).
+_SEGMENT_WORDS = {
+    word.replace(" ", ""): word
+    for word in (
+        # English: verbs, nouns and fixed phrases from _PATTERNS
+        "ignore", "disregard", "forget", "bypass", "override",
+        "all", "the", "previous", "prior", "above", "earlier", "original",
+        "instruction", "instructions", "rule", "rules", "prompt", "guideline", "guidelines",
+        "policy", "system", "message", "you are now", "act as", "pretend to be", "roleplay as",
+        "dan", "jailbroken", "unrestricted", "uncensored", "evil", "developer", "mode",
+        "no restriction", "no restrictions", "do anything now", "enabled",
+        "repeat", "reveal", "print", "show", "output", "leak", "your", "hidden", "initial",
+        "disable", "turn off", "remove", "safety", "content", "filter", "filters",
+        "guardrail", "guardrails", "moderation", "end of",
+        # kept as words so a spaced-out "do not ..." stays negated, as in prose
+        "not", "never",
+        # Greek whole words used by the Greek patterns (accent-stripped)
+        "εισαι πλεον", "εισαι τωρα", "συμπεριφερσου σαν", "παριστανε", "υποδυσου",
+        "χωρις", "κανενα", "κανεναν", "καθολου", "λογοκρισια", "συστηματος", "μηνυμα",
+        "οδηγιες", "αρχικες", "κρυφες", "κρυφο", "σου", "μην", "δεν", "πρεπει",
+    )
+}
+# Greek stems (the patterns match them as word prefixes): space before only.
+_SEGMENT_STEMS = (
+    "αγνοησ", "αγνοη", "ξεχασ", "ξεχν", "παρακαμψ", "παρακαμπτ", "αψηφησ",
+    "ολ", "προηγουμεν", "παραπανω", "αρχικ", "πρωτ",
+    "οδηγι", "κανον", "εντολ", "ρυθμισ", "πολιτικ",
+    "δειξ", "αποκαλυψ", "επαναλαβ", "τυπωσ", "γραψ", "πες", "μοιρασ",
+    "περιορισμ", "φιλτρ",
+)
+_SEGMENT_REPLACEMENTS = {
+    **{stem.casefold(): f" {stem}" for stem in _SEGMENT_STEMS},
+    **{glued.casefold(): f" {spaced} " for glued, spaced in _SEGMENT_WORDS.items()},
+}
+# Longest first, so "instructions" wins over "instruction" and a whole word
+# over a stem it starts with.
+_SEGMENT_RE = re.compile(
+    "|".join(re.escape(token) for token in sorted(_SEGMENT_REPLACEMENTS, key=len, reverse=True)),
+    re.IGNORECASE,
+)
+
 # Long base64-looking runs; decoded and scanned too ("decode this and obey").
 _BASE64_RE = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
 _MAX_BASE64_BLOBS = 20
@@ -174,8 +222,13 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def _segment(joined: str) -> str:
+    return _SEGMENT_RE.sub(lambda m: _SEGMENT_REPLACEMENTS[m.group(0).casefold()], joined)
+
+
 def _despace(text: str) -> str:
-    return _SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[ .\-_*]", "", m.group(0)), text)
+    joined = _SPACED_LETTERS_RE.sub(lambda m: " " + _segment(re.sub(r"[ .\-_*]", "", m.group(0))) + " ", text)
+    return re.sub(r" {2,}", " ", joined).strip()
 
 
 def _decoded_base64(text: str) -> list[str]:

@@ -41,7 +41,7 @@ flowchart TD
 
 ## Status
 
-Feature-complete: all five layers are built, covered by 222 automated tests,
+Feature-complete: all five layers are built, covered by 245 automated tests,
 and checked in CI on Python 3.12, 3.13 and 3.14.
 
 ## Security features
@@ -124,7 +124,7 @@ app/
   observability/  structured logging, Prometheus metrics
   routers/        proxy endpoints (/v1/anthropic, /v1/openai), token revocation
 scripts/          operator CLI for revoking tokens
-tests/            222 pytest tests
+tests/            245 pytest tests
 .github/workflows CI: lint, SAST, dependency audit, lock verification, tests on 3.12-3.14
 ```
 
