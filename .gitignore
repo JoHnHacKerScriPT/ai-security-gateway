@@ -3,6 +3,10 @@ __pycache__/
 .venv/
 venv/
 .env
+# Any other env variant (.env.save from nano, .env.local, .env.backup...) can
+# hold real secrets too. Only the template is meant to be committed.
+.env.*
+!.env.example
 # Local terminal transcripts: can contain tokens, keys or command output.
 PowerShell*.txt
 *.egg-info/
