@@ -195,6 +195,10 @@ pytest
 - **Not independently audited.** The code has been reviewed and is covered by
   tests, but has not had a professional penetration test.
 
+## Reporting a vulnerability
+
+Please report security issues privately. See [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE) © 2026 John Athanasiadis
