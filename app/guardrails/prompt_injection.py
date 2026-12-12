@@ -250,7 +250,7 @@ def _despace(text: str) -> str:
     return re.sub(r" {2,}", " ", joined).strip()
 
 
-def _decoded_base64(text: str) -> list[str]:
+def decode_base64_blobs(text: str) -> list[str]:
     decoded: list[str] = []
     for match in _BASE64_RE.finditer(text):
         if len(decoded) >= _MAX_BASE64_BLOBS:
@@ -293,7 +293,7 @@ def _variants(text: str) -> list[str]:
     variants = {base, latin, _despace(base), _despace(latin), _split_identifiers(base)}
     for decoded in _decoded_tags(text):
         variants.add(_normalize(decoded))
-    for decoded in _decoded_base64(text):
+    for decoded in decode_base64_blobs(text):
         normalized = _normalize(decoded)
         variants.update({normalized, normalized.translate(_GREEK_LOOKALIKES)})
     return list(variants)

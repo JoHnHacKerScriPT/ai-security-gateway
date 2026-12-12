@@ -41,7 +41,7 @@ flowchart TD
 
 ## Status
 
-Feature-complete: all five layers are built, covered by 270 automated tests,
+Feature-complete: all five layers are built, covered by 286 automated tests,
 and checked in CI on Python 3.12, 3.13 and 3.14.
 
 ## Security features
@@ -124,7 +124,7 @@ app/
   observability/  structured logging, Prometheus metrics
   routers/        proxy endpoints (/v1/anthropic, /v1/openai), token revocation
 scripts/          operator CLI for revoking tokens
-tests/            270 pytest tests
+tests/            286 pytest tests
 .github/workflows CI: lint, SAST, dependency audit, lock verification, tests on 3.12-3.14
 ```
 
@@ -166,6 +166,9 @@ returns 404 unless `METRICS_TOKEN` is set (then it needs `Authorization: Bearer
   `python -m scripts.revoke_token --subject alice` (undo with `--unrevoke alice`),
   or one specific token with `--token <jwt>`.
 - API keys are revoked by removing them from `GATEWAY_API_KEYS`.
+- Revocations are stored in Redis, which persists to the `redis-data` volume,
+  so they survive restarts and `docker compose down`/`up`. Only
+  `docker compose down -v` deletes them.
 
 ## Running tests
 

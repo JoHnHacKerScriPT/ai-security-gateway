@@ -10,6 +10,14 @@ services:
   redis:
     # Pinned by digest (see Dockerfile for how to update).
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    # Token revocations live here, so they must survive a restart: without
+    # persistence, `docker compose down && up` emptied Redis and a revoked
+    # (e.g. stolen) token worked again. The append-only file logs every write
+    # (synced each second) to a named volume that outlives the container.
+    # Only `docker compose down -v` deletes it.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
     # Not published to the host: only the gateway can reach it.
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -40,3 +48,6 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+
+volumes:
+  redis-data:

@@ -303,8 +303,11 @@ def test_failed_metrics_attempts_are_locked_out(client, set_env):
     wrong = {"Authorization": "Bearer wrong"}
     statuses = [client.get("/metrics", headers=wrong).status_code for _ in range(11)]
     assert statuses == [401] * 10 + [429]
-    # Locked out even with the right token until the window expires.
-    assert client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).status_code == 429
+    # Wrong guesses stay locked out, but the right token is always accepted:
+    # behind a reverse proxy everyone shares one IP, and refusing it let an
+    # attacker blind monitoring with 10 bad requests (external review #8).
+    assert client.get("/metrics", headers=wrong).status_code == 429
+    assert client.get("/metrics", headers={"Authorization": f"Bearer {METRICS_TOKEN}"}).status_code == 200
 
 
 def test_successful_scrapes_are_never_throttled(client, set_env):

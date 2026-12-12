@@ -40,9 +40,14 @@ async def lifespan(app: FastAPI):
 
 
 # /metrics skips the general rate limiter (so a Prometheus scraper is never
-# throttled), so FAILED token attempts get their own per-IP limit instead:
-# after this many failures in the window, the IP is refused without the
-# token even being compared.
+# throttled), so FAILED token attempts get their own per-IP limit instead.
+#
+# The CORRECT token is always accepted, even from a locked-out IP. Behind a
+# reverse proxy every client shares one IP, so a lockout that also refused
+# the right token let an attacker blind monitoring (Prometheus included) with
+# 10 bad requests. Accepting it costs no brute-force protection: METRICS_TOKEN
+# must be 32+ characters, far beyond guessing. The lockout still answers
+# wrong guesses with 429 and stops them flooding the security log.
 METRICS_MAX_FAILED_ATTEMPTS = 10
 METRICS_FAILURE_WINDOW_SECONDS = 300
 
@@ -55,31 +60,33 @@ async def _require_metrics_access(request: Request) -> None:
             raise HTTPException(status_code=404)
         return
 
+    token = bearer_token_from_header(request.headers.get("authorization")) or ""
+    if hmac.compare_digest(token.encode(), settings.metrics_token.encode()):
+        return
+
     client_ip = request.client.host if request.client else "unknown"
     failures_key = f"metrics_auth_failures:{client_ip}"
     redis = get_redis()
-    failures = int(await redis.get(failures_key) or 0)
-    if failures >= METRICS_MAX_FAILED_ATTEMPTS:
+    failures = await redis.incr(failures_key)
+    if failures == 1:
+        await redis.expire(failures_key, METRICS_FAILURE_WINDOW_SECONDS)
+    AUTH_FAILURES_TOTAL.labels(reason="bad_metrics_token").inc()
+
+    if failures > METRICS_MAX_FAILED_ATTEMPTS:
+        # Locked out: still counted (metric above), no longer logged one by one.
         raise HTTPException(
             status_code=429,
             detail="Too many failed metrics authentication attempts.",
             headers={"Retry-After": str(METRICS_FAILURE_WINDOW_SECONDS)},
         )
-
-    token = bearer_token_from_header(request.headers.get("authorization")) or ""
-    if not hmac.compare_digest(token.encode(), settings.metrics_token.encode()):
-        failures = await redis.incr(failures_key)
-        if failures == 1:
-            await redis.expire(failures_key, METRICS_FAILURE_WINDOW_SECONDS)
-        AUTH_FAILURES_TOTAL.labels(reason="bad_metrics_token").inc()
-        log_security_event(
-            "auth_failed",
-            reason="bad_metrics_token",
-            client_ip=client_ip,
-            path=request.scope["path"],
-            failed_attempts=failures,
-        )
-        raise HTTPException(status_code=401, detail="Invalid metrics token", headers={"WWW-Authenticate": "Bearer"})
+    log_security_event(
+        "auth_failed",
+        reason="bad_metrics_token",
+        client_ip=client_ip,
+        path=request.scope["path"],
+        failed_attempts=failures,
+    )
+    raise HTTPException(status_code=401, detail="Invalid metrics token", headers={"WWW-Authenticate": "Bearer"})
 
 
 def create_app() -> FastAPI:
