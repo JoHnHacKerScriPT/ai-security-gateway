@@ -123,10 +123,14 @@ class Settings(BaseSettings):
     allowed_image_domains: str = ""
     # Redact personal data (emails, phones, IBANs, cards, ...) in answer text.
     redact_output_pii: bool = True
-    # Block an answer that repeats this many consecutive words of the system
+    # Flag an answer that repeats this many consecutive words of the system
     # prompt; 0 turns the check off (e.g. when the prompt dictates a fixed
-    # sentence the model must say).
-    system_prompt_leak_min_words: int = Field(default=8, ge=0)
+    # sentence the model must say). 15 rather than 8: RAG apps put documents
+    # in the system prompt, and quoting a short passage is the point there.
+    system_prompt_leak_min_words: int = Field(default=15, ge=0)
+    # "block" the flagged answer, or only "log" it (for RAG apps that quote
+    # their documents at length). A leaked canary always blocks.
+    system_prompt_leak_action: Literal["block", "log"] = "block"
     # Add a random canary token to every system prompt and block answers that
     # contain it. Off by default because it changes the prompt sent upstream.
     system_prompt_canary: bool = False

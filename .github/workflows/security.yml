@@ -60,6 +60,21 @@ jobs:
               --platform manylinux2014_x86_64 --platform any \
               -d "/tmp/lockcheck-$v" -r requirements.lock
           done
+      - name: Verify requirements.lock matches requirements.txt
+        # Re-resolves requirements.txt with the current lock as the preferred
+        # versions. If requirements.txt changed (e.g. a Dependabot bump) but
+        # the lock wasn't regenerated, the pinned versions differ: fail, since
+        # the Docker image installs from the lock.
+        run: |
+          pip install --quiet uv==0.13.10
+          cp requirements.lock /tmp/lock-check.txt
+          uv pip compile requirements.txt --generate-hashes --universal --python-version 3.12 \
+            --no-header --quiet -o /tmp/lock-check.txt
+          pins() { grep -E '^[a-z0-9]' "$1" | cut -d' ' -f1 | sort; }
+          if ! diff <(pins requirements.lock) <(pins /tmp/lock-check.txt); then
+            echo "::error::requirements.lock is out of date: regenerate it (see its header)."
+            exit 1
+          fi
 
   test:
     name: Tests (pytest, Python ${{ matrix.python-version }})

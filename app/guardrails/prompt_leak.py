@@ -3,19 +3,23 @@
 The gateway sees both the request's system prompt and the model's answer,
 so it can check the answer for the prompt itself:
 
-  * Verbatim repeats: the answer is blocked when it repeats a run of
-    SYSTEM_PROMPT_LEAK_MIN_WORDS (default 8) consecutive words of the system
-    prompt. Comparison is on normalized words (case, accents, punctuation,
-    invisible characters and whitespace ignored), so reformatting the text
-    doesn't hide it. Set it to 0 to switch the check off, e.g. when the
-    system prompt dictates a fixed sentence the model must say.
+  * Verbatim repeats: the answer is flagged when it repeats a run of
+    SYSTEM_PROMPT_LEAK_MIN_WORDS (default 15) consecutive words of the
+    system prompt. Comparison is on normalized words (case, accents,
+    punctuation, invisible characters and whitespace ignored), also after
+    joining letters split by dashes/spaces and decoding base64, so
+    reformatting doesn't hide it. SYSTEM_PROMPT_LEAK_ACTION decides whether
+    a flagged answer is blocked or only logged (RAG apps quote documents
+    from their system prompt on purpose). 0 words switches the check off.
   * Canary (optional, SYSTEM_PROMPT_CANARY=true): a random token is added to
     the system prompt of each request. It has no other use, so finding it in
     the answer (even spaced out) proves the prompt leaked, however the rest
     was reworded.
 
-A translation or paraphrase of the system prompt is NOT detected by the
-word-for-word check; the canary catches it only if the token is copied too.
+A translation, paraphrase, reordering or a word inserted between every word
+is NOT detected by the word-for-word check; the canary catches those only
+if the token is copied too. The canary changes the system prompt on every
+request, which defeats the provider's prompt caching for it.
 """
 from __future__ import annotations
 
@@ -23,6 +27,8 @@ import re
 import secrets
 import unicodedata
 from collections.abc import Iterable
+
+from app.guardrails.prompt_injection import decode_base64_blobs
 
 _WORD_RE = re.compile(r"\w+")
 
@@ -83,9 +89,24 @@ def _words(text: str) -> list[str]:
     return _WORD_RE.findall(text.casefold())
 
 
+# "n-e-v-e-r" / "n.e.v.e.r": single characters joined by separators; and
+# single characters separated by single spaces ("n e v e r   r e v e a l").
+_SEPARATED_LETTERS_RE = re.compile(r"\b\w(?:[.\-_*]\w)+\b")
+_SPACED_LETTER_GAP_RE = re.compile(r"(?<=\b\w) (?=\w\b)")
+
+
+def _answer_variants(text: str) -> list[str]:
+    """The text plus cheap de-obfuscations: letters joined back up, and any
+    base64 it contains decoded."""
+    joined = _SEPARATED_LETTERS_RE.sub(lambda m: re.sub(r"[.\-_*]", "", m.group(0)), text)
+    joined = _SPACED_LETTER_GAP_RE.sub("", joined)
+    return [text, joined, *decode_base64_blobs(text)]
+
+
 def repeats_system_prompt(answer_texts: Iterable[str], system_prompt: str, min_words: int) -> bool:
     """True when some answer text contains `min_words` consecutive words of
-    the system prompt, in order."""
+    the system prompt, in order (also with letters separated by dashes or
+    spaces, or base64-encoded)."""
     if min_words <= 0:
         return False
     prompt = _words(system_prompt)
@@ -93,9 +114,10 @@ def repeats_system_prompt(answer_texts: Iterable[str], system_prompt: str, min_w
         return False
     windows = {tuple(prompt[i:i + min_words]) for i in range(len(prompt) - min_words + 1)}
     for text in answer_texts:
-        words = _words(text)
-        if any(tuple(words[i:i + min_words]) in windows for i in range(len(words) - min_words + 1)):
-            return True
+        for variant in _answer_variants(text):
+            words = _words(variant)
+            if any(tuple(words[i:i + min_words]) in windows for i in range(len(words) - min_words + 1)):
+                return True
     return False
 
 

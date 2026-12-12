@@ -152,35 +152,48 @@ def _inspect_and_return(response, principal: Principal, system_prompt: str = "",
 
     finding = inspect_output(payload, system_prompt=system_prompt, canary=canary)
     if finding.blocked:
-        for reason in finding.reasons:
-            THREATS_BLOCKED_TOTAL.labels(threat_type=reason).inc()
-        log_security_event(
-            "output_blocked", principal=principal.subject, reasons=finding.reasons
-        )
-        # The specific reasons go to the security log only: telling the caller
-        # which detector fired would help them tune a bypass.
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "error": "output_blocked_by_guardrail",
-                "message": "The upstream response was blocked because it appears to contain a "
-                "leaked secret, the system prompt or dangerous code.",
-            },
-        )
+        _block_output(principal, finding.reasons)
+    if finding.reasons:
+        # Flagged but allowed (insecure code with BLOCK_INSECURE_CODE_OUTPUT
+        # off, a verbatim prompt match with SYSTEM_PROMPT_LEAK_ACTION=log).
+        log_security_event("output_flagged", principal=principal.subject, reasons=finding.reasons)
 
     # Not blocked: rewrite the text the client will show (external images,
-    # links carrying data, personal data). Tool-call inputs are left alone.
+    # links carrying data, disallowed HTML, personal data). Tool-call inputs
+    # are left alone.
     summary = sanitize_output(payload)
+    if summary.unsafe:
+        # The rewrite couldn't make the text render safely: fail closed.
+        _block_output(principal, ["output_exfiltration_unresolved"])
     if summary.images_removed:
         THREATS_BLOCKED_TOTAL.labels(threat_type="output_exfiltration_image").inc(summary.images_removed)
     if summary.links_neutralized:
         THREATS_BLOCKED_TOTAL.labels(threat_type="output_exfiltration_link").inc(summary.links_neutralized)
+    if summary.html_neutralized:
+        THREATS_BLOCKED_TOTAL.labels(threat_type="output_disallowed_html").inc()
     if summary.changed:
         log_security_event(
             "output_sanitized",
             principal=principal.subject,
             images_removed=summary.images_removed,
             links_neutralized=summary.links_neutralized,
+            html_neutralized=summary.html_neutralized,
             pii_kinds=summary.pii_kinds,
         )
     return payload
+
+
+def _block_output(principal: Principal, reasons: list[str]):
+    for reason in reasons:
+        THREATS_BLOCKED_TOTAL.labels(threat_type=reason).inc()
+    log_security_event("output_blocked", principal=principal.subject, reasons=reasons)
+    # The specific reasons go to the security log only: telling the caller
+    # which detector fired would help them tune a bypass.
+    raise HTTPException(
+        status_code=502,
+        detail={
+            "error": "output_blocked_by_guardrail",
+            "message": "The upstream response was blocked because it appears to contain a "
+            "leaked secret, the system prompt, dangerous code or content that could leak data.",
+        },
+    )

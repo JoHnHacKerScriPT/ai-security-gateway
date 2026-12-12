@@ -18,6 +18,7 @@ returned to the caller for audit logging (never sent upstream).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from app.guardrails.secret_patterns import SECRET_PATTERNS
@@ -108,53 +109,34 @@ class RedactionResult:
         return bool(self.matches)
 
 
-def redact(text: str) -> RedactionResult:
+def _card_valid(candidate: str) -> bool:
+    digits = re.sub(r"[ .-]", "", candidate)
+    return 13 <= len(digits) <= 19 and _luhn_valid(digits)
+
+
+def redact(text: str, *, keep: Callable[[str, re.Match], bool] | None = None) -> RedactionResult:
+    """Redact personal data and secrets. `keep(kind, match)` may veto a
+    redaction (match.string is the text at that point): answers use it to
+    leave bare numbers alone unless a keyword says what they are."""
     matches: list[PIIMatch] = []
     counters: dict[str, int] = {}
 
-    def _next_placeholder(kind: str) -> str:
-        counters[kind] = counters.get(kind, 0) + 1
-        return f"[{kind}_REDACTED_{counters[kind]}]"
-
-    def _sub_email(m: re.Match) -> str:
-        placeholder = _next_placeholder("EMAIL")
-        matches.append(PIIMatch("EMAIL", m.group(0), placeholder))
-        return placeholder
-
-    def _sub_credit_card(m: re.Match) -> str:
-        digits = re.sub(r"[ .-]", "", m.group(0))
-        if not (13 <= len(digits) <= 19) or not _luhn_valid(digits):
-            return m.group(0)
-        placeholder = _next_placeholder("CREDIT_CARD")
-        matches.append(PIIMatch("CREDIT_CARD", m.group(0), placeholder))
-        return placeholder
-
-    def _sub_afm(m: re.Match) -> str:
-        if not _afm_valid(m.group(0)):
-            return m.group(0)
-        placeholder = _next_placeholder("AFM")
-        matches.append(PIIMatch("AFM", m.group(0), placeholder))
-        return placeholder
-
-    def _sub_phone(m: re.Match) -> str:
-        placeholder = _next_placeholder("PHONE")
-        matches.append(PIIMatch("PHONE", m.group(0), placeholder))
-        return placeholder
-
-    def _sub_secret(m: re.Match) -> str:
-        placeholder = _next_placeholder("SECRET")
-        matches.append(PIIMatch("SECRET", m.group(0), placeholder))
-        return placeholder
-
-    def _sub_validated(kind: str, is_valid):
+    def _sub_validated(kind: str, is_valid=None):
         def _sub(m: re.Match) -> str:
-            if not is_valid(m.group(0)):
+            if (is_valid is not None and not is_valid(m.group(0))) or (keep is not None and keep(kind, m)):
                 return m.group(0)
-            placeholder = _next_placeholder(kind)
+            counters[kind] = counters.get(kind, 0) + 1
+            placeholder = f"[{kind}_REDACTED_{counters[kind]}]"
             matches.append(PIIMatch(kind, m.group(0), placeholder))
             return placeholder
 
         return _sub
+
+    _sub_secret = _sub_validated("SECRET")
+    _sub_email = _sub_validated("EMAIL")
+    _sub_credit_card = _sub_validated("CREDIT_CARD", _card_valid)
+    _sub_phone = _sub_validated("PHONE")
+    _sub_afm = _sub_validated("AFM", _afm_valid)
 
     # Order matters:
     #  * secrets first: a key can contain digit runs the number patterns
