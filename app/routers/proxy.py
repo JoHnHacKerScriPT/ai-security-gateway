@@ -15,7 +15,8 @@ from app.core.request_policy import enforce_anthropic_policy, enforce_openai_pol
 from app.core.secrets import get_anthropic_api_key, get_openai_api_key
 from app.core.security import Principal, get_current_principal
 from app.core.upstream import forward_with_retry
-from app.guardrails.output_inspection import inspect_output
+from app.guardrails import prompt_leak
+from app.guardrails.output_inspection import inspect_output, sanitize_output
 from app.observability.logging import log_security_event
 from app.observability.metrics import THREATS_BLOCKED_TOTAL
 
@@ -42,6 +43,7 @@ async def proxy_anthropic_messages(
     # Guardrails are CPU-bound regex work: run them in a worker thread so one
     # heavy request can't stall the event loop (and every other caller).
     sanitized_body = await run_in_threadpool(_apply_input_guardrails, enforce_anthropic_policy(body), principal)
+    system_prompt, canary = _prepare_leak_checks(sanitized_body)
 
     client = request.app.state.http_client
     response = await forward_with_retry(
@@ -58,7 +60,7 @@ async def proxy_anthropic_messages(
         max_retries=settings.upstream_max_retries,
     )
 
-    return await run_in_threadpool(_inspect_and_return, response, principal)
+    return await run_in_threadpool(_inspect_and_return, response, principal, system_prompt, canary)
 
 
 _OPENAI_BODY_EXAMPLE = {
@@ -76,6 +78,7 @@ async def proxy_openai_chat_completions(
     settings = get_settings()
 
     sanitized_body = await run_in_threadpool(_apply_input_guardrails, enforce_openai_policy(body), principal)
+    system_prompt, canary = _prepare_leak_checks(sanitized_body)
 
     client = request.app.state.http_client
     response = await forward_with_retry(
@@ -91,7 +94,7 @@ async def proxy_openai_chat_completions(
         max_retries=settings.upstream_max_retries,
     )
 
-    return await run_in_threadpool(_inspect_and_return, response, principal)
+    return await run_in_threadpool(_inspect_and_return, response, principal, system_prompt, canary)
 
 
 def _apply_input_guardrails(body: dict, principal: Principal) -> dict:
@@ -124,7 +127,15 @@ def _relay_upstream_error(status_code: int, payload, principal: Principal):
     )
 
 
-def _inspect_and_return(response, principal: Principal):
+def _prepare_leak_checks(sanitized_body: dict) -> tuple[str, str | None]:
+    """The system prompt the model will see (for the verbatim-leak check),
+    and the canary added to it when SYSTEM_PROMPT_CANARY is on."""
+    system_prompt = prompt_leak.system_prompt_text(sanitized_body)
+    canary = prompt_leak.add_canary(sanitized_body) if get_settings().system_prompt_canary else None
+    return system_prompt, canary
+
+
+def _inspect_and_return(response, principal: Principal, system_prompt: str = "", canary: str | None = None):
     if response.status_code >= 500:
         raise HTTPException(status_code=502, detail="Upstream provider error.")
 
@@ -139,7 +150,7 @@ def _inspect_and_return(response, principal: Principal):
         # Don't run output guardrails on the provider's own error payloads.
         _relay_upstream_error(response.status_code, payload, principal)
 
-    finding = inspect_output(payload)
+    finding = inspect_output(payload, system_prompt=system_prompt, canary=canary)
     if finding.blocked:
         for reason in finding.reasons:
             THREATS_BLOCKED_TOTAL.labels(threat_type=reason).inc()
@@ -153,8 +164,23 @@ def _inspect_and_return(response, principal: Principal):
             detail={
                 "error": "output_blocked_by_guardrail",
                 "message": "The upstream response was blocked because it appears to contain a "
-                "leaked secret or dangerous code.",
+                "leaked secret, the system prompt or dangerous code.",
             },
         )
 
+    # Not blocked: rewrite the text the client will show (external images,
+    # links carrying data, personal data). Tool-call inputs are left alone.
+    summary = sanitize_output(payload)
+    if summary.images_removed:
+        THREATS_BLOCKED_TOTAL.labels(threat_type="output_exfiltration_image").inc(summary.images_removed)
+    if summary.links_neutralized:
+        THREATS_BLOCKED_TOTAL.labels(threat_type="output_exfiltration_link").inc(summary.links_neutralized)
+    if summary.changed:
+        log_security_event(
+            "output_sanitized",
+            principal=principal.subject,
+            images_removed=summary.images_removed,
+            links_neutralized=summary.links_neutralized,
+            pii_kinds=summary.pii_kinds,
+        )
     return payload

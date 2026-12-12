@@ -10,7 +10,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Values that appear in docs/.env.example. A secret equal to one of these is
@@ -116,6 +116,21 @@ class Settings(BaseSettings):
     max_input_tokens: int = 8000
     block_insecure_code_output: bool = True
 
+    # ---- Output protections (Layer 4) ----
+    # Images in answers that load from another site are stripped (they can
+    # exfiltrate data when rendered). Comma-separated domains whose images may
+    # stay; subdomains included. Empty = strip every external image.
+    allowed_image_domains: str = ""
+    # Redact personal data (emails, phones, IBANs, cards, ...) in answer text.
+    redact_output_pii: bool = True
+    # Block an answer that repeats this many consecutive words of the system
+    # prompt; 0 turns the check off (e.g. when the prompt dictates a fixed
+    # sentence the model must say).
+    system_prompt_leak_min_words: int = Field(default=8, ge=0)
+    # Add a random canary token to every system prompt and block answers that
+    # contain it. Off by default because it changes the prompt sent upstream.
+    system_prompt_canary: bool = False
+
     # ---- Cost controls (Denial-of-Wallet) ----
     max_request_bytes: int = 1_000_000
     # Upper bound for max_tokens / max_completion_tokens; also injected as the
@@ -195,6 +210,10 @@ class Settings(BaseSettings):
     @property
     def openai_model_allowlist(self) -> frozenset[str]:
         return _parse_csv(self.allowed_openai_models)
+
+    @property
+    def allowed_image_domain_list(self) -> frozenset[str]:
+        return frozenset(domain.lower().lstrip(".") for domain in _parse_csv(self.allowed_image_domains))
 
 
 @lru_cache

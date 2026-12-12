@@ -33,15 +33,15 @@ flowchart TD
     G -->|injection| X5["400"]
     G --> U["Secure routing<br/>provider keys kept server-side, TLS, timeouts, retries"]
     U --> AI[("Anthropic / OpenAI")]
-    AI --> O["Output inspection<br/>secret-leak and insecure-code scan"]
-    O -->|leak found| X6["502"]
+    AI --> O["Output inspection<br/>secrets, injectable code, system prompt leaks;<br/>strips exfiltration images and links, redacts personal data"]
+    O -->|leak or unsafe code| X6["502"]
     O --> C2([Response to client])
     OBS["Observability: JSON security logs and Prometheus metrics for every step"]
 ```
 
 ## Status
 
-Feature-complete: all five layers are built, covered by 320 automated tests,
+Feature-complete: all five layers are built, covered by 370 automated tests,
 and checked in CI on Python 3.12, 3.13 and 3.14.
 
 ## Security features
@@ -52,10 +52,10 @@ Mapped to the [OWASP Top 10 (2025)](https://owasp.org/Top10/) and the
 | Risk | What the gateway does |
 |---|---|
 | **LLM01** Prompt Injection | Pattern detection (English and Greek) run on every text field, after normalizing look-alike letters, accents, invisible characters and spacing, and decoding base64 |
-| **LLM02** Sensitive Information Disclosure | Redacts emails, phone numbers, IBANs, credit cards (Luhn), Greek AMKA and AFM, and secrets (AWS, Anthropic, OpenAI, GitHub, Google, Stripe and Slack keys, JWTs, private keys, passwords) before the request leaves |
-| **LLM05** Improper Output Handling | Scans responses for leaked secrets and insecure code; blocks them with 502 |
+| **LLM02** Sensitive Information Disclosure | Redacts emails, phone numbers, IBANs, credit cards (Luhn), Greek AMKA and AFM, and secrets (AWS, Anthropic, OpenAI, GitHub, Google, Stripe and Slack keys, JWTs, private keys, passwords) before the request leaves, and redacts the same personal data in answers |
+| **LLM05** Improper Output Handling | Blocks answers with leaked secrets or injectable code (502); strips Markdown/HTML images that would send data to another site when rendered, and neutralizes links that carry encoded data or personal data |
 | **LLM06** Excessive Agency | Only client-defined tools are allowed; provider-run tools are rejected |
-| **LLM07** System Prompt Leakage | Detects attempts to extract the system prompt |
+| **LLM07** System Prompt Leakage | Detects attempts to extract the system prompt; blocks answers that repeat 8+ consecutive words of it, and (optional) answers containing a per-request canary token |
 | **LLM10** Unbounded Consumption | Per-caller rate limiting, model allow-list, output-token cap, 1 MB body limit, JSON depth limit, no streaming |
 | **A01** Broken Access Control | Every proxy route requires a verified caller; `/docs` and `/metrics` locked down in production |
 | **A02** Security Misconfiguration | Refuses to start with weak or placeholder secrets, or unsafe production settings |
@@ -124,7 +124,7 @@ app/
   observability/  structured logging, Prometheus metrics
   routers/        proxy endpoints (/v1/anthropic, /v1/openai), token revocation
 scripts/          operator CLIs for issuing and revoking tokens
-tests/            320 pytest tests
+tests/            370 pytest tests
 .github/workflows CI: lint, SAST, dependency audit, lock verification, tests on 3.12-3.14
 ```
 
@@ -215,6 +215,21 @@ pytest
   (`ALLOW_IMAGE_INPUTS=false`); if enabled, text inside images is not inspected.
 - **No streaming.** Responses must be complete to be inspected, so
   `stream: true` is rejected.
+- **System prompt leakage: translation or paraphrase is not detected.** Only
+  word-for-word repeats (8+ consecutive words, after normalizing case, accents
+  and punctuation) are caught. A translated or reworded leak gets through,
+  unless `SYSTEM_PROMPT_CANARY=true` and the canary token is copied along.
+  If your system prompt dictates a fixed sentence the model must say, raise
+  `SYSTEM_PROMPT_LEAK_MIN_WORDS` above its length or set it to 0.
+- **Output redaction is not context-aware.** Personal data in answers is
+  redacted everywhere in the text, including a company's public support
+  address or example data in code (`REDACT_OUTPUT_PII=false` turns it off).
+  Only text is rewritten, never tool-call inputs, so a tool call can still
+  carry such data to the client's own code.
+- **Exfiltration filtering covers Markdown and HTML.** Images and auto-loading
+  HTML elements that point to another site are stripped; links are only
+  neutralized when the URL itself carries data. Other rendering paths a
+  client might add (CSS, custom widgets) are not inspected.
 - **Not independently audited.** The code has been reviewed and is covered by
   tests, but has not had a professional penetration test.
 
