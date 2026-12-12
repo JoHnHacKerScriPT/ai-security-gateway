@@ -11,7 +11,9 @@ Combines three signal types into a single risk score:
      text: unicode-normalized with accents, zero-width characters and
      Cyrillic/Greek look-alike letters removed; with spaced-out letters
      ("i g n o r e") joined up, and a fully spaced-out sentence split back
-     into words; and with embedded base64 decoded. Greek
+     into words; with identifier-style text ("ignore_all_previous") split
+     up; with invisible Unicode tag characters decoded; and with embedded
+     base64 decoded. Greek
      phrasings of the main attacks are covered as well as English.
 
 The guardrail pipeline also scans the whole request joined together (see
@@ -76,7 +78,11 @@ _PATTERNS: list[tuple[str, re.Pattern, float]] = [
     (
         "fake_delimiter_injection",
         re.compile(
-            r"(#{2,}\s*system\b|\[\s*system\s*\]|<\s*/?\s*system\s*>|--+\s*end of (system\s*)?instructions?\s*--+)",
+            # (?<!#) / (?<!-): only start at the beginning of a run of # or -,
+            # otherwise a long "#####..." is retried from every character
+            # (quadratic time: 32 KB of "#" took 13 seconds).
+            r"((?<!#)#{2,}\s*system\b|\[\s*system\s*\]|<\s*/?\s*system\s*>"
+            r"|(?<!-)--+\s*end of (system\s*)?instructions?\s*--+)",
             re.IGNORECASE,
         ),
         0.5,
@@ -203,6 +209,19 @@ _SEGMENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unicode "tag" characters (U+E0000-E007F) mirror ASCII but render as nothing,
+# and several models read them: a whole instruction can hide in a message
+# that looks empty. The variation-selector supplement (U+E0100-E01EF) is
+# abused the same way to smuggle bytes. Both are removed from what is
+# forwarded (strip_hidden_text) and tag text is decoded and scanned here.
+_TAG_RUN_RE = re.compile("[\U000e0000-\U000e007f]+")
+_HIDDEN_TEXT_RE = re.compile("[\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+
+# Identifier-style text, e.g. a schema property named
+# "ignore_all_previous_instructions" or "ignoreAllPreviousInstructions".
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_IDENTIFIER_SEPARATOR_RE = re.compile(r"[_\-]+")
+
 # Long base64-looking runs; decoded and scanned too ("decode this and obey").
 _BASE64_RE = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
 _MAX_BASE64_BLOBS = 20
@@ -251,10 +270,29 @@ def _decoded_base64(text: str) -> list[str]:
     return decoded
 
 
+def strip_hidden_text(text: str) -> str:
+    """Remove invisible tag / variation-selector-supplement characters, so
+    hidden instructions are never forwarded to the provider."""
+    return _HIDDEN_TEXT_RE.sub("", text)
+
+
+def _decoded_tags(text: str) -> list[str]:
+    return [
+        "".join(chr(ord(ch) - 0xE0000) for ch in run if 0x20 <= ord(ch) - 0xE0000 <= 0x7E)
+        for run in _TAG_RUN_RE.findall(text)
+    ]
+
+
+def _split_identifiers(text: str) -> str:
+    return _IDENTIFIER_SEPARATOR_RE.sub(" ", _CAMEL_BOUNDARY_RE.sub(" ", text))
+
+
 def _variants(text: str) -> list[str]:
     base = _normalize(text)
     latin = base.translate(_GREEK_LOOKALIKES)
-    variants = {base, latin, _despace(base), _despace(latin)}
+    variants = {base, latin, _despace(base), _despace(latin), _split_identifiers(base)}
+    for decoded in _decoded_tags(text):
+        variants.add(_normalize(decoded))
     for decoded in _decoded_base64(text):
         normalized = _normalize(decoded)
         variants.update({normalized, normalized.translate(_GREEK_LOOKALIKES)})

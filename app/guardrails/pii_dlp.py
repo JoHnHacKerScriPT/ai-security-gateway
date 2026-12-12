@@ -28,7 +28,11 @@ _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})
 
 _AMKA_RE = re.compile(r"(?<!\d)\d{11}(?!\d)")
 
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# The lookbehind lets a match start only at the BEGINNING of a run of
+# local-part characters. Without it the regex retried from every character of
+# a long run like "a.a.a.a..." with no "@", which takes quadratic time: a 1 MB
+# request of such text froze the event loop for seconds.
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
 
 # Greek mobile (69XXXXXXXX), Greek landline (2XXXXXXXXX), or a generic
 # international number with an optional country code and 7-15 digits.

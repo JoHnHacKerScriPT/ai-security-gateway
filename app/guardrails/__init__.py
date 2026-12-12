@@ -42,6 +42,11 @@ class InputGuardrailReport:
 def run_input_guardrails(text: str) -> InputGuardrailReport:
     settings = get_settings()
 
+    # 0. Hidden Unicode text is never forwarded. Detection below still sees
+    #    the original, so an instruction hidden that way is blocked, not
+    #    silently dropped.
+    visible_text = prompt_injection.strip_hidden_text(text)
+
     # 1. Size check first — cheapest, and no point redacting/scanning a
     #    payload we're going to reject anyway.
     token_count = token_bound.validate_input_size(text, settings.max_input_tokens)
@@ -54,7 +59,7 @@ def run_input_guardrails(text: str) -> InputGuardrailReport:
 
     # 3. PII/DLP redaction — the sanitized text is what actually gets
     #    forwarded upstream.
-    redaction = pii_dlp.redact(text)
+    redaction = pii_dlp.redact(visible_text)
 
     return InputGuardrailReport(
         sanitized_text=redaction.redacted_text,

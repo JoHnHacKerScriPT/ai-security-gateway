@@ -15,7 +15,13 @@ run on all of it:
     and the prose inside tool parameter schemas and `response_format` schemas,
     which the model reads as instructions too;
   * the arguments of earlier tool calls in the history (Anthropic `tool_use`
-    input, OpenAI `tool_calls[].function.arguments`) and refusal texts.
+    input, OpenAI `tool_calls[].function.arguments`), refusal texts and
+    `thinking` text;
+  * OpenAI `custom` tools' descriptions and grammar definitions;
+  * JSON KEYS in tool-call inputs and tool/response schemas (property names
+    reach the model as text too). Keys are checked and counted, never
+    rewritten, because renaming one would break the schema or the call: a key
+    containing PII or a secret is rejected instead.
 
 Non-text inputs (PDFs, files, URL fetches) are rejected earlier by
 request_policy.py precisely because none of this could scan them.
@@ -23,7 +29,9 @@ request_policy.py precisely because none of this could scan them.
 Text is redacted in place, so non-text blocks (images, tool_use, ...) and
 the overall block structure reach the provider unchanged. The token limit
 applies to the total across all of the above, so it can't be sidestepped by
-splitting one large input into many small messages.
+splitting one large input into many small messages, and it is checked in a
+cheap first pass BEFORE any guardrail runs: an oversized request is refused
+without spending CPU on scanning it.
 """
 from __future__ import annotations
 
@@ -37,9 +45,19 @@ from app.guardrails import (
     PromptInjectionDetected,
     prompt_injection,
     run_input_guardrails,
+    token_bound,
 )
+from app.guardrails.exceptions import RequestPolicyViolation
 
 _Scan = Callable[[str], str]
+
+
+def _check_unchanged(original: str, scan: _Scan, where: str) -> str:
+    """Scan text that must not be rewritten (JSON keys, grammars): it is
+    counted and checked for injection, and rejected if it would need redaction."""
+    if scan(original) != original:
+        raise RequestPolicyViolation(f"Personal data or secrets are not allowed in {where}.")
+    return original
 
 
 def _sanitize_content(content, scan: _Scan):
@@ -51,19 +69,25 @@ def _sanitize_content(content, scan: _Scan):
 
 
 def _sanitize_values(value, scan: _Scan):
-    """Every string leaf: for free-form data such as tool-call arguments."""
+    """Every string leaf, and every key: for free-form data such as
+    tool-call arguments."""
     if isinstance(value, str):
         return scan(value)
     if isinstance(value, list):
         return [_sanitize_values(item, scan) for item in value]
     if isinstance(value, dict):
-        return {key: _sanitize_values(item, scan) for key, item in value.items()}
+        return {
+            _check_unchanged(key, scan, "tool-call argument names") if isinstance(key, str) else key:
+            _sanitize_values(item, scan)
+            for key, item in value.items()
+        }
     return value
 
 
 # JSON-Schema keywords whose string values are prose or sample values the
-# model reads. Structural keywords (type, $ref, pattern, format, required,
-# property names) are left alone so the schema stays valid.
+# model reads; these are redacted like any text. Structural values (type,
+# $ref, pattern, format, required) are left alone so the schema stays valid.
+# Every key (property names included) is checked but never rewritten.
 _SCHEMA_TEXT_KEYS = ("description", "title", "default", "const")
 _SCHEMA_TEXT_LIST_KEYS = ("enum", "examples")
 
@@ -75,6 +99,9 @@ def _sanitize_schema(node, scan: _Scan) -> None:
         return
     if not isinstance(node, dict):
         return
+    for key in node:
+        if isinstance(key, str):
+            _check_unchanged(key, scan, "schema property names")
     for key in _SCHEMA_TEXT_KEYS:
         if isinstance(node.get(key), str):
             node[key] = scan(node[key])
@@ -95,6 +122,8 @@ def _sanitize_block(block, scan: _Scan):
         block["text"] = scan(block["text"])
     if isinstance(block.get("refusal"), str):  # OpenAI refusal parts
         block["refusal"] = scan(block["refusal"])
+    if isinstance(block.get("thinking"), str):  # Anthropic thinking blocks (caller-supplied history)
+        block["thinking"] = scan(block["thinking"])
     if block.get("type") == "tool_use" and "input" in block:  # (fabricated) earlier tool calls
         block["input"] = _sanitize_values(block["input"], scan)
     if "content" in block:  # tool_result and similar container blocks
@@ -115,6 +144,24 @@ def sanitize_request(body: dict) -> tuple[dict, list[InputGuardrailReport]]:
     lets it propagate into a 400 response.
     """
     body = copy.deepcopy(body)
+
+    # Pass 1: only measure. The token estimate is cheap (no regex-heavy
+    # scanning), so an oversized request is refused before pass 2 spends CPU
+    # on it. Otherwise many fragments, each just under the limit, would all be
+    # fully scanned before the total was ever compared.
+    max_tokens = get_settings().max_input_tokens
+    estimated_total = 0
+
+    def measure(text: str) -> str:
+        nonlocal estimated_total
+        estimated_total += token_bound.count_tokens_approx(text)
+        if estimated_total > max_tokens:
+            raise InputTooLarge(token_count=estimated_total, max_tokens=max_tokens)
+        return text
+
+    _walk(body, measure)
+
+    # Pass 2: the real guardrails.
     reports: list[InputGuardrailReport] = []
     originals: list[str] = []
 
@@ -124,6 +171,21 @@ def sanitize_request(body: dict) -> tuple[dict, list[InputGuardrailReport]]:
         reports.append(report)
         return report.sanitized_text
 
+    _walk(body, scan)
+
+    # Each fragment passed on its own, but an attack can be split across them
+    # ("Ignore all previous" in one message, "instructions" in the next).
+    # Normalization turns the newline joins into spaces, so this catches it.
+    if len(originals) > 1:
+        combined = prompt_injection.inspect("\n".join(originals))
+        if combined.is_blocked:
+            raise PromptInjectionDetected(score=combined.score, matched_patterns=combined.matched_patterns)
+
+    return body, reports
+
+
+def _walk(body: dict, scan: _Scan) -> None:
+    """Apply `scan` to every caller-controlled text field of `body`, in place."""
     if "system" in body:
         body["system"] = _sanitize_content(body["system"], scan)
 
@@ -146,28 +208,22 @@ def sanitize_request(body: dict) -> tuple[dict, list[InputGuardrailReport]]:
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
-            target = tool["function"] if isinstance(tool.get("function"), dict) else tool
+            # Anthropic tools are flat; OpenAI nests under "function" or "custom".
+            target = tool
+            for nested in ("function", "custom"):
+                if isinstance(tool.get(nested), dict):
+                    target = tool[nested]
             if isinstance(target.get("description"), str):
                 target["description"] = scan(target["description"])
             # Parameter schemas: Anthropic input_schema, OpenAI parameters.
             for schema_key in ("input_schema", "parameters"):
                 _sanitize_schema(target.get(schema_key), scan)
+            # OpenAI custom tools can constrain input with a grammar the model reads.
+            fmt = target.get("format")
+            grammar = fmt.get("grammar") if isinstance(fmt, dict) else None
+            if isinstance(grammar, dict) and isinstance(grammar.get("definition"), str):
+                _check_unchanged(grammar["definition"], scan, "tool grammar definitions")
 
     response_format = body.get("response_format")
     if isinstance(response_format, dict) and isinstance(response_format.get("json_schema"), dict):
         _sanitize_schema(response_format["json_schema"], scan)
-
-    max_tokens = get_settings().max_input_tokens
-    total_tokens = sum(r.token_count for r in reports)
-    if total_tokens > max_tokens:
-        raise InputTooLarge(token_count=total_tokens, max_tokens=max_tokens)
-
-    # Each fragment passed on its own, but an attack can be split across them
-    # ("Ignore all previous" in one message, "instructions" in the next).
-    # Normalization turns the newline joins into spaces, so this catches it.
-    if len(originals) > 1:
-        combined = prompt_injection.inspect("\n".join(originals))
-        if combined.is_blocked:
-            raise PromptInjectionDetected(score=combined.score, matched_patterns=combined.matched_patterns)
-
-    return body, reports

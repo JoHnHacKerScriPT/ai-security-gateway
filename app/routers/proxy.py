@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 from app.core.message_payload import sanitize_request
@@ -38,7 +39,9 @@ async def proxy_anthropic_messages(
 ):
     settings = get_settings()
 
-    sanitized_body = _apply_input_guardrails(enforce_anthropic_policy(body), principal)
+    # Guardrails are CPU-bound regex work: run them in a worker thread so one
+    # heavy request can't stall the event loop (and every other caller).
+    sanitized_body = await run_in_threadpool(_apply_input_guardrails, enforce_anthropic_policy(body), principal)
 
     client = request.app.state.http_client
     response = await forward_with_retry(
@@ -55,7 +58,7 @@ async def proxy_anthropic_messages(
         max_retries=settings.upstream_max_retries,
     )
 
-    return _inspect_and_return(response, principal)
+    return await run_in_threadpool(_inspect_and_return, response, principal)
 
 
 _OPENAI_BODY_EXAMPLE = {
@@ -72,7 +75,7 @@ async def proxy_openai_chat_completions(
 ):
     settings = get_settings()
 
-    sanitized_body = _apply_input_guardrails(enforce_openai_policy(body), principal)
+    sanitized_body = await run_in_threadpool(_apply_input_guardrails, enforce_openai_policy(body), principal)
 
     client = request.app.state.http_client
     response = await forward_with_retry(
@@ -88,7 +91,7 @@ async def proxy_openai_chat_completions(
         max_retries=settings.upstream_max_retries,
     )
 
-    return _inspect_and_return(response, principal)
+    return await run_in_threadpool(_inspect_and_return, response, principal)
 
 
 def _apply_input_guardrails(body: dict, principal: Principal) -> dict:
