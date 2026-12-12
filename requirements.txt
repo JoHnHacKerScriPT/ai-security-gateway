@@ -5,6 +5,6 @@ pydantic==2.14.4
 pydantic-settings==2.7.1
 PyJWT==2.15.0
 redis==5.2.1
-prometheus-client==0.21.1
+prometheus-client==0.26.0
 structlog==24.4.0
 markdown-it-py==4.3.0  # CommonMark parser: finds what a renderer would render (output exfiltration)
