@@ -265,8 +265,11 @@ _SEGMENT_RE = re.compile(
 # that looks empty. The variation-selector supplement (U+E0100-E01EF) is
 # abused the same way to smuggle bytes. Both are removed from what is
 # forwarded (strip_hidden_text) and tag text is decoded and scanned here.
-_TAG_RUN_RE = re.compile("[\U000e0000-\U000e007f]+")
-_HIDDEN_TEXT_RE = re.compile("[\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+# Raw strings: the \U escapes reach the regex engine as text, so the exact
+# ranges stay readable to the engine and to scanners such as CodeQL (which
+# misread the literal invisible characters as an overly large range).
+_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]+")
+_HIDDEN_TEXT_RE = re.compile(r"[\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
 
 # Identifier-style text, e.g. a schema property named
 # "ignore_all_previous_instructions" or "ignoreAllPreviousInstructions".
