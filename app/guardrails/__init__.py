@@ -14,16 +14,12 @@ from app.guardrails import pii_dlp, prompt_injection, token_bound
 from app.guardrails.exceptions import (
     GuardrailViolation,
     InputTooLarge,
-    InsecureCodeDetected,
-    OutputSecretLeak,
     PromptInjectionDetected,
 )
 
 __all__ = [
     "GuardrailViolation",
     "InputTooLarge",
-    "InsecureCodeDetected",
-    "OutputSecretLeak",
     "PromptInjectionDetected",
     "run_input_guardrails",
     "InputGuardrailReport",

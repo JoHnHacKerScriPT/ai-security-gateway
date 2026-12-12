@@ -1,0 +1,26 @@
+# Weekly update PRs for everything that is pinned. CI (security.yml) runs on
+# each PR: tests on 3.12-3.14, Bandit, pip-audit and the lock hash check.
+#
+# Python: Dependabot updates requirements.txt / requirements-dev.txt. After
+# merging a requirements.txt change, regenerate requirements.lock (see its
+# header): the Docker image installs from the lock.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # Actions are pinned to commit SHAs; Dependabot keeps the SHA and the
+  # version comment in step.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  # The python base image in the Dockerfile is pinned by digest.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly

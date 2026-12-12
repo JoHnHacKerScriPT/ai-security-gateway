@@ -54,8 +54,8 @@ _api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False, description="
 
 
 def create_access_token(subject: str, expire_minutes: int | None = None) -> str:
-    """Issue a signed JWT for `subject`. Used by the gateway's own /auth/token
-    endpoint (or by an operator minting tokens out-of-band)."""
+    """Issue a signed JWT for `subject`. There is deliberately no public token
+    endpoint: operators mint tokens out-of-band with `python -m scripts.issue_token`."""
     settings = get_settings()
     ttl = expire_minutes if expire_minutes is not None else settings.jwt_expire_minutes
     now = int(time.time())

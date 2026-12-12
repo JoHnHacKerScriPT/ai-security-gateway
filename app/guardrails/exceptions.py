@@ -36,21 +36,3 @@ class RequestPolicyViolation(GuardrailViolation):
 
     def __init__(self, message: str):
         super().__init__(code="request_policy_violation", message=message)
-
-
-class OutputSecretLeak(GuardrailViolation):
-    def __init__(self, matched_patterns: list[str]):
-        super().__init__(
-            code="output_secret_leak",
-            message="Response blocked: it appears to contain leaked credentials/secrets.",
-            details={"matched_patterns": matched_patterns},
-        )
-
-
-class InsecureCodeDetected(GuardrailViolation):
-    def __init__(self, matched_patterns: list[str]):
-        super().__init__(
-            code="insecure_code_detected",
-            message="Response flagged: it contains potentially dangerous code patterns.",
-            details={"matched_patterns": matched_patterns},
-        )

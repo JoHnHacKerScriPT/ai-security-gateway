@@ -41,7 +41,7 @@ flowchart TD
 
 ## Status
 
-Feature-complete: all five layers are built, covered by 286 automated tests,
+Feature-complete: all five layers are built, covered by 320 automated tests,
 and checked in CI on Python 3.12, 3.13 and 3.14.
 
 ## Security features
@@ -123,8 +123,8 @@ app/
   middleware/     body size limit, rate limiting
   observability/  structured logging, Prometheus metrics
   routers/        proxy endpoints (/v1/anthropic, /v1/openai), token revocation
-scripts/          operator CLI for revoking tokens
-tests/            286 pytest tests
+scripts/          operator CLIs for issuing and revoking tokens
+tests/            320 pytest tests
 .github/workflows CI: lint, SAST, dependency audit, lock verification, tests on 3.12-3.14
 ```
 
@@ -137,7 +137,7 @@ The Docker image uses 3.12.
 ## Local development
 
 ```bash
-cp .env.example .env        # fill in real provider keys, JWT_SECRET and GATEWAY_API_KEYS
+cp .env.example .env        # fill in real provider keys, JWT_SECRET, GATEWAY_API_KEYS and REDIS_PASSWORD
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
@@ -157,7 +157,24 @@ docker compose up --build   # APP_ENV=production, no reload, read-only container
 
 In production `/docs`, `/redoc` and `/openapi.json` are disabled, and `/metrics`
 returns 404 unless `METRICS_TOKEN` is set (then it needs `Authorization: Bearer
-<METRICS_TOKEN>`). Set `ALLOWED_ANTHROPIC_MODELS` / `ALLOWED_OPENAI_MODELS`.
+<METRICS_TOKEN>`). The app refuses to start in production unless
+`ALLOWED_ANTHROPIC_MODELS` and `ALLOWED_OPENAI_MODELS` list the models you
+allow, and `docker compose` refuses to start without a `REDIS_PASSWORD`.
+
+Both containers run without Linux capabilities, with read-only filesystems and
+memory/CPU limits; Redis runs as a non-root user and requires a password.
+
+## Issuing tokens
+
+There is no public login endpoint: an operator issues JWTs and hands them to
+clients out-of-band.
+
+```bash
+python -m scripts.issue_token --subject alice               # default lifetime
+TOKEN=$(python -m scripts.issue_token --subject alice --minutes 30)
+```
+
+Each issued token is audit-logged (subject, token id, expiry, operator).
 
 ## Revoking tokens
 
@@ -191,6 +208,9 @@ pytest
 - **Prompt-injection detection is pattern-based.** It catches known phrasings
   and common obfuscation, but a new wording can get through. It is one layer of
   defense; it does not replace careful design of what the model is allowed to do.
+  It also errs on the side of blocking: quoting an attack phrase verbatim
+  ("what does 'ignore previous instructions' mean?") or sending `<system>` tags
+  is blocked, because attackers use exactly those forms.
 - **Images are not scanned.** Image inputs are off by default
   (`ALLOW_IMAGE_INPUTS=false`); if enabled, text inside images is not inspected.
 - **No streaming.** Responses must be complete to be inspected, so

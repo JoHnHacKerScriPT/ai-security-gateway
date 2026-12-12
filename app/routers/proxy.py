@@ -25,7 +25,7 @@ router = APIRouter(prefix="/v1", tags=["proxy"])
 
 
 _ANTHROPIC_BODY_EXAMPLE = {
-    "model": "claude-3-5-sonnet-20241022",
+    "model": "claude-sonnet-5-5",
     "max_tokens": 100,
     "messages": [{"role": "user", "content": "Hello, Claude!"}],
 }

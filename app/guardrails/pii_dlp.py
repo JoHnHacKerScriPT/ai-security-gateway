@@ -24,7 +24,9 @@ from app.guardrails.secret_patterns import SECRET_PATTERNS
 
 # Country code, 2 check digits, then 11-30 alphanumerics, optionally in
 # space-separated groups of 4 (the printed format).
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
+# Case-insensitive: people type "gr16 0110 ..." too; the mod-97 check still
+# filters out random letter/digit runs.
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b", re.IGNORECASE)
 
 _AMKA_RE = re.compile(r"(?<!\d)\d{11}(?!\d)")
 
@@ -36,12 +38,15 @@ _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:
 
 # Greek mobile (69XXXXXXXX), Greek landline (2XXXXXXXXX), or a generic
 # international number with an optional country code and 7-15 digits.
+# Also an area or country code in parentheses: "(210) 123-4567", "(+30) 6941234567".
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+?30\s?)?(?:69\d{8}|2\d{9})(?!\d)"
+    r"(?<![\w)])\(\+?\d{1,4}\)[ .-]?\d{3,4}(?:[ .-]?\d{2,4}){1,3}(?!\d)"
+    r"|(?<!\d)(?:\+?30\s?)?(?:69\d{8}|2\d{9})(?!\d)"
     r"|(?<!\d)\+\d{1,3}[ .-]?\(?\d{2,4}\)?(?:[ .-]?\d{2,4}){2,4}(?!\d)"
 )
 
-_CREDIT_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+# Digit groups separated by spaces, dashes or dots ("4111.1111.1111.1111").
+_CREDIT_CARD_RE = re.compile(r"(?<!\d)(?:\d[ .-]?){13,19}(?!\d)")
 
 _AFM_RE = re.compile(r"(?<!\d)\d{9}(?!\d)")
 
@@ -117,7 +122,7 @@ def redact(text: str) -> RedactionResult:
         return placeholder
 
     def _sub_credit_card(m: re.Match) -> str:
-        digits = re.sub(r"[ -]", "", m.group(0))
+        digits = re.sub(r"[ .-]", "", m.group(0))
         if not (13 <= len(digits) <= 19) or not _luhn_valid(digits):
             return m.group(0)
         placeholder = _next_placeholder("CREDIT_CARD")

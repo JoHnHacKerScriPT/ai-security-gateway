@@ -1,7 +1,10 @@
 # Production-style stack: the image runs exactly as built (no source mount,
-# no auto-reload) with a locked-down container.
+# no auto-reload) with locked-down containers.
 #
 #   docker compose up --build
+#
+# Needs REDIS_PASSWORD in .env (compose refuses to start without it):
+#   python -c "import secrets; print(secrets.token_urlsafe(32))"
 #
 # For development with live reload, layer the dev override on top:
 #
@@ -15,7 +18,20 @@ services:
     # (e.g. stolen) token worked again. The append-only file logs every write
     # (synced each second) to a named volume that outlives the container.
     # Only `docker compose down -v` deletes it.
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    #
+    # --requirepass: Redis holds the rate-limit counters and the revocation
+    # list; anything else that ends up on this network must not be able to
+    # read or clear them.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env (see the comment at the top of docker-compose.yml)}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}  # lets the healthcheck's redis-cli authenticate
     volumes:
       - redis-data:/data
     # Not published to the host: only the gateway can reach it.
@@ -24,8 +40,17 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    # The image's own non-root "redis" user, so the entrypoint never needs
+    # root (or the capabilities to switch users): everything can be dropped.
+    user: "999:1000"
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
 
   gateway:
     build: .
@@ -35,11 +60,17 @@ services:
       - .env
     environment:
       APP_ENV: production
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       USE_FAKE_REDIS: "false"
     depends_on:
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     read_only: true
     tmpfs:
       - /tmp
@@ -47,6 +78,10 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Resource caps: one runaway request (or a flood) can't take the host down.
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     restart: unless-stopped
 
 volumes:

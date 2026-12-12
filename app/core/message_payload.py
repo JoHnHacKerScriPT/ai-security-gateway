@@ -18,6 +18,7 @@ run on all of it:
     input, OpenAI `tool_calls[].function.arguments`), refusal texts and
     `thinking` text;
   * OpenAI `custom` tools' descriptions and grammar definitions;
+  * end-user identifiers: OpenAI `user` and `metadata`, Anthropic `metadata`;
   * JSON KEYS in tool-call inputs and tool/response schemas (property names
     reach the model as text too). Keys are checked and counted, never
     rewritten, because renaming one would break the schema or the call: a key
@@ -227,3 +228,11 @@ def _walk(body: dict, scan: _Scan) -> None:
     response_format = body.get("response_format")
     if isinstance(response_format, dict) and isinstance(response_format.get("json_schema"), dict):
         _sanitize_schema(response_format["json_schema"], scan)
+
+    # End-user identifiers sent to the provider for abuse tracking (OpenAI
+    # `user`, Anthropic `metadata.user_id`, OpenAI `metadata`): callers often
+    # put an email address there, which the provider then stores.
+    if isinstance(body.get("user"), str):
+        body["user"] = scan(body["user"])
+    if isinstance(body.get("metadata"), dict):
+        body["metadata"] = _sanitize_values(body["metadata"], scan)

@@ -97,8 +97,8 @@ class Settings(BaseSettings):
     # Dev-only escape hatch: use fakeredis's in-process FakeAsyncRedis instead of a
     # real Redis connection. Never set this in production - see redis_client.py.
     use_fake_redis: bool = False
-    rate_limit_requests: int = 60
-    rate_limit_window_seconds: int = 60
+    # Token bucket per caller: up to `capacity` requests at once, refilled at
+    # `refill_per_second` (60 and 1.0 = bursts of 60, then 1 request/second).
     rate_limit_bucket_capacity: int = 60
     rate_limit_refill_per_second: float = 1.0
 
@@ -121,7 +121,8 @@ class Settings(BaseSettings):
     # Upper bound for max_tokens / max_completion_tokens; also injected as the
     # OpenAI default when the caller sends neither.
     max_output_tokens: int = 4096
-    # Comma-separated model allow-lists. Empty means any model is accepted.
+    # Comma-separated model allow-lists. Empty means any model is accepted,
+    # which is only allowed in development: production refuses to start.
     allowed_anthropic_models: str = ""
     allowed_openai_models: str = ""
     # Images can carry instructions the text guardrails can't read, so they
@@ -148,6 +149,15 @@ class Settings(BaseSettings):
             # In-process fake Redis: rate limits and token revocations would be
             # per-process and lost on restart.
             raise ValueError("USE_FAKE_REDIS must not be enabled when APP_ENV=production.")
+        if self.app_env == "production":
+            # An empty allow-list accepts ANY model, including the most
+            # expensive ones: in production that has to be a deliberate list.
+            for name in ("allowed_anthropic_models", "allowed_openai_models"):
+                if not _parse_csv(getattr(self, name)):
+                    raise ValueError(
+                        f"{name.upper()} must list the allowed models when APP_ENV=production "
+                        "(an empty list would accept any model)."
+                    )
         return self
 
     @model_validator(mode="after")

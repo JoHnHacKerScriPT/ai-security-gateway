@@ -96,7 +96,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="AI Security Gateway",
         description="Security reverse proxy in front of AI provider APIs.",
-        version="0.1.0",
+        version="1.0.0",
         lifespan=lifespan,
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,

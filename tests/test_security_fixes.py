@@ -396,7 +396,7 @@ def test_metrics_requires_token_when_configured(client, set_env):
 
 
 def test_production_disables_docs_and_unprotected_metrics(app_and_redis, set_env):
-    set_env(APP_ENV="production")
+    set_env(APP_ENV="production", ALLOWED_ANTHROPIC_MODELS="claude-test", ALLOWED_OPENAI_MODELS="gpt-test")
     from fastapi.testclient import TestClient
 
     from app.main import create_app

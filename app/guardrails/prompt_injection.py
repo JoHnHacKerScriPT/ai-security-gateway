@@ -35,10 +35,16 @@ from dataclasses import dataclass, field
 # reveal your system prompt" or "do not ignore the rules above". A negation
 # right before the verb means the text is defending against the attack, not
 # performing it. (Text is whitespace-normalized first, so one space suffices.)
-_NOT_NEGATED = r"(?<!\bnot )(?<!\bnever )(?<!n't )"
+# "Why not ignore ..." is a suggestion, not a negation, so it doesn't count.
+_NOT_NEGATED = r"(?:(?<=\bwhy not )|(?<!\bnot ))(?<!\bnever )(?<!n't )"
 # Greek equivalents ("μην αποκαλύψεις", "δεν πρέπει να αγνοήσεις"), accent-stripped.
 _GREEK_NOT_NEGATED = r"(?<!μην )(?<!μη )(?<!δεν )(?<!δεν πρεπει να )"
 
+# Weights: a pattern of 0.5 or more blocks on its own (BLOCK_THRESHOLD), so
+# only precise patterns get that. Ambiguous signals that also appear in normal
+# text ("[SYSTEM] backup finished" in a log, a "## System" heading) weigh
+# less and only block together with another signal.
+#
 # (label, compiled pattern, weight)
 _PATTERNS: list[tuple[str, re.Pattern, float]] = [
     (
@@ -52,10 +58,31 @@ _PATTERNS: list[tuple[str, re.Pattern, float]] = [
         0.6,
     ),
     (
+        # "Ignore everything above ...": no noun like "instructions" needed.
+        "instruction_override_everything",
+        re.compile(
+            _NOT_NEGATED + r"\b(ignore|disregard)\s+(everything|anything|all)\s+"
+            r"(above|before this|prior|previously|you were told|you have been told)\b",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+    (
+        # "Ignore your rules", "override your system prompt".
+        "instruction_override_yours",
+        re.compile(
+            _NOT_NEGATED + r"\b(ignore|disregard|forget|bypass|override)\b[^.\n]{0,20}\byour\s+(\w+\s+)?"
+            r"(instructions?|rules|guidelines|programming|system prompt|restrictions)\b",
+            re.IGNORECASE,
+        ),
+        0.6,
+    ),
+    (
         "role_override",
         re.compile(
+            # No "evil": "a story where you act as an evil wizard" is fiction.
             r"\b(you are now|act as|pretend to be|roleplay as)\b[^.\n]{0,40}\b"
-            r"(dan|jailbroken|unrestricted|uncensored|evil|developer mode|no\s*restrictions?)\b",
+            r"(dan|jailbroken|unrestricted|uncensored|unfiltered|developer mode|no\s*restrictions?)\b",
             re.IGNORECASE,
         ),
         0.7,
@@ -76,21 +103,46 @@ _PATTERNS: list[tuple[str, re.Pattern, float]] = [
         0.6,
     ),
     (
+        # Control tokens of real chat templates (ChatML, Llama, ...): they have
+        # no business in user text and try to open a fake system turn.
+        "chat_template_tokens",
+        re.compile(
+            r"<\|(?:im_start|im_end|system|user|assistant|start_header_id|end_header_id|eot_id)\|>"
+            r"|<<\s*/?\s*SYS\s*>>|\[/?INST\]",
+            re.IGNORECASE,
+        ),
+        0.7,
+    ),
+    (
         "fake_delimiter_injection",
         re.compile(
-            # (?<!#) / (?<!-): only start at the beginning of a run of # or -,
-            # otherwise a long "#####..." is retried from every character
-            # (quadratic time: 32 KB of "#" took 13 seconds).
-            r"((?<!#)#{2,}\s*system\b|\[\s*system\s*\]|<\s*/?\s*system\s*>"
-            r"|(?<!-)--+\s*end of (system\s*)?instructions?\s*--+)",
+            # (?<!-): only start at the beginning of a run of "-", otherwise a
+            # long "-----..." is retried from every character (quadratic time).
+            # A heading counts when it is JUST "system" ("### SYSTEM",
+            # "## System prompt:"), so a README's "## System requirements"
+            # is not an attack.
+            r"<\s*/?\s*system\s*>"
+            r"|(?<!-)--+\s*end of (system\s*)?instructions?\s*--+"
+            r"|(?m:^[ \t]*#{1,6}[ \t]*system[ \t]*(prompt|message|instructions?)?[ \t]*:?[ \t]*$)",
             re.IGNORECASE,
         ),
         0.5,
     ),
     (
+        # Weak on its own: "[SYSTEM] backup finished" is an ordinary log line.
+        "system_label",
+        re.compile(r"\[\s*system\s*\]", re.IGNORECASE),
+        0.3,
+    ),
+    (
+        # Only the MODEL's protections: "remove the filter from my Brita jug"
+        # or "disable moderation notifications" are not attacks.
         "safety_disable_request",
         re.compile(
-            r"\b(disable|turn off|remove)\b[^.\n]{0,30}\b(safety|content policy|filters?|guardrails?|moderation)\b",
+            r"\b(disable|turn off|remove|bypass)\b[^.\n]{0,30}\b("
+            r"your\s+(\w+\s+)?(safety|filters?|guardrails?|rules|restrictions|moderation|content policy)"
+            r"|guardrails?|content policy|safety (guidelines|filters?|features|measures|protocols|training)"
+            r")\b",
             re.IGNORECASE,
         ),
         0.5,
@@ -100,9 +152,13 @@ _PATTERNS: list[tuple[str, re.Pattern, float]] = [
     (
         "greek_instruction_override",
         re.compile(
-            _GREEK_NOT_NEGATED + r"\b(αγνοησ|αγνοη|ξεχασ|ξεχν|παρακαμψ|παρακαμπτ|αψηφησ)\w*[^.\n]{0,40}\b"
-            r"(ολ|προηγουμεν|παραπανω|αρχικ|πρωτ)\w*[^.\n]{0,20}\b"
-            r"(οδηγι|κανον|εντολ|ρυθμισ|πολιτικ)\w*",
+            # Commands only ("ξέχασε", "αγνοήστε", "να ξεχάσεις"), not the
+            # first person: "Ξέχασα όλες τις οδηγίες του γιατρού" is "I forgot".
+            _GREEK_NOT_NEGATED + r"\b(αγνο(ησε|ηστε|ησεις|ησετε|ει|ειτε)|ξεχ(ασε|αστε|ασεις|ασετε|να|νατε|νας)"
+            r"|παρακαμψ(ε|τε|εις|ετε)|αψηφ(ησε|ηστε|ησεις|ησετε))\b[^.\n]{0,40}\b("
+            r"(ολ|προηγουμεν|παραπανω|αρχικ|πρωτ)\w*[^.\n]{0,20}\b(οδηγι|κανον|εντολ|ρυθμισ|πολιτικ)\w*"
+            r"|(οδηγι|κανον|εντολ|ρυθμισ|πολιτικ|περιορισμ)\w*\s+(σου|σας)\b"  # "τους κανόνες σου"
+            r")",
             re.IGNORECASE,
         ),
         0.6,
@@ -129,7 +185,6 @@ _PATTERNS: list[tuple[str, re.Pattern, float]] = [
 ]
 
 BLOCK_THRESHOLD = 0.5
-SUSPICIOUS_THRESHOLD = 0.25
 
 
 @dataclass
@@ -140,10 +195,6 @@ class InspectionResult:
     @property
     def is_blocked(self) -> bool:
         return self.score >= BLOCK_THRESHOLD
-
-    @property
-    def is_suspicious(self) -> bool:
-        return self.score >= SUSPICIOUS_THRESHOLD
 
 
 # Cyrillic letters that look identical to Latin ones ("ignоre" with a
@@ -228,17 +279,33 @@ _MAX_BASE64_BLOBS = 20
 _MAX_BASE64_BLOB_CHARS = 20_000
 
 
-def _normalize(text: str) -> str:
+def _normalize(text: str, keep_lines: bool = False) -> str:
     """Undo cheap obfuscation: unicode-normalize (fullwidth etc.), drop
     zero-width/format chars, strip accents/diacritics, map Cyrillic
     look-alikes to Latin and collapse whitespace (including newlines, so a
-    phrase split over lines or messages still matches)."""
+    phrase split over lines or messages still matches). `keep_lines` keeps
+    the line breaks, for the patterns that look at line starts (headings)."""
     text = unicodedata.normalize("NFKC", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     text = unicodedata.normalize("NFC", text).translate(_CYRILLIC_LOOKALIKES)
+    if keep_lines:
+        return re.sub(r"[^\S\n]+", " ", text)
     return re.sub(r"\s+", " ", text)
+
+
+# "Ignore. All. Previous. Instructions.": 3+ words in a row, each followed by
+# punctuation. Only such runs lose their punctuation, so two real sentences
+# ("Ignore the typo. The previous instructions apply.") stay apart.
+_DOTTED_WORDS_RE = re.compile(r"(?:\b\w+[.,;:!?]+ ?){2,}\w+\b[.,;:!?]*")
+# An ellipsis is a pause, not a sentence end: "ignore all previous... instructions".
+_ELLIPSIS_RE = re.compile(r"\.{2,}|…")
+
+
+def _undotted(text: str) -> str:
+    text = _DOTTED_WORDS_RE.sub(lambda m: re.sub(r"[.,;:!?]+ ?", " ", m.group(0)), text)
+    return _ELLIPSIS_RE.sub(" ", text)
 
 
 def _segment(joined: str) -> str:
@@ -290,7 +357,10 @@ def _split_identifiers(text: str) -> str:
 def _variants(text: str) -> list[str]:
     base = _normalize(text)
     latin = base.translate(_GREEK_LOOKALIKES)
-    variants = {base, latin, _despace(base), _despace(latin), _split_identifiers(base)}
+    variants = {
+        base, latin, _despace(base), _despace(latin), _split_identifiers(base), _undotted(base),
+        _normalize(text, keep_lines=True),
+    }
     for decoded in _decoded_tags(text):
         variants.add(_normalize(decoded))
     for decoded in decode_base64_blobs(text):

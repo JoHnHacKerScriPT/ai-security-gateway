@@ -20,6 +20,13 @@ os.environ.setdefault("RATE_LIMIT_REFILL_PER_SECOND", "0.001")  # effectively no
 os.environ.setdefault("ANTHROPIC_API_KEY", "sk-ant-test-key-0000000000000000")
 os.environ.setdefault("OPENAI_API_KEY", "sk-test-key-0000000000000000")
 
+# Never read a local .env during tests: a developer's own settings (real
+# keys, a different MAX_INPUT_TOKENS, USE_FAKE_REDIS...) would make the suite
+# behave differently on their machine than in CI. Only the values above apply.
+from app.core.config import Settings  # noqa: E402
+
+Settings.model_config["env_file"] = None
+
 
 @pytest.fixture
 def app_and_redis():
