@@ -83,6 +83,9 @@ publicly.
 - Production dependencies are pinned to exact versions **and** sha256 hashes;
   Docker images are pinned by digest and GitHub Actions by commit SHA.
 - Every security fix comes with a test that reproduces the original problem.
+- The prompt-injection detector is measured against a fixed set of attacks
+  and harmless look-alikes on every change; CI fails if it gets worse
+  (see [eval/RESULTS.md](eval/RESULTS.md)).
 - The app refuses to start with weak or placeholder secrets, and secrets are
   never committed (`.env` and its variants are ignored by Git).
 
