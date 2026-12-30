@@ -1,9 +1,9 @@
 -r requirements.txt
 pytest==9.2.0
 pytest-asyncio==1.5.0
-pytest-cov==6.0.0
-fakeredis[lua]==2.26.2   # [lua] pulls in lupa, needed to execute our rate-limit Lua script
+pytest-cov==7.1.0
+fakeredis[lua]==2.42.0   # [lua] pulls in lupa, needed to execute our rate-limit Lua script
 bandit==1.9.4
 ruff==0.17.8
-respx==0.22.0
-pip-audit==2.7.3
+respx==0.23.1
+pip-audit==2.10.1
