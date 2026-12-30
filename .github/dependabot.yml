@@ -1,26 +1,38 @@
-# Weekly update PRs for everything that is pinned. CI (security.yml) runs on
-# each PR: tests on 3.12-3.14, Bandit, pip-audit and the lock hash check.
+# Monthly, grouped update PRs for everything that is pinned. CI (security.yml)
+# runs on each PR: tests on 3.12-3.14, Bandit, pip-audit, the detector
+# evaluation and the lock checks.
 #
-# Python: Dependabot updates requirements.txt / requirements-dev.txt. After
-# merging a requirements.txt change, regenerate requirements.lock (see its
-# header): the Docker image installs from the lock.
+# Python: Dependabot updates requirements.txt / requirements-dev.txt in one PR.
+# If requirements.txt changed, the lock check fails until requirements.lock is
+# regenerated on that PR's branch (see the header of requirements.lock), then
+# CI turns green. Known vulnerabilities are caught on every push by pip-audit.
 version: 2
 updates:
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    groups:
+      python-dependencies:
+        patterns: ["*"]
 
   # Actions are pinned to commit SHAs; Dependabot keeps the SHA and the
   # version comment in step.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
 
-  # The python base image in the Dockerfile is pinned by digest.
+  # The python base image is pinned by digest. Stay on 3.12 (requires-python
+  # and requirements.lock cover 3.12-3.14; the image moves deliberately), but
+  # keep getting patch and digest updates.
   - package-ecosystem: docker
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
